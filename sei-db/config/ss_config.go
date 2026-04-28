@@ -76,6 +76,10 @@ type StateStoreConfig struct {
 	// When true, data is routed to separate DBs by EVM key family while
 	// preserving the same logical store key and full key encoding inside each DB.
 	SeparateEVMSubDBs bool `mapstructure:"evm-separate-dbs"`
+
+	// HistoricalOffloadDSN, when set, wraps the SS so reads below the
+	// primary's earliest version fall back to the Cockroach offload store.
+	HistoricalOffloadDSN string `mapstructure:"historical-offload-dsn"`
 }
 
 // DefaultStateStoreConfig returns the default StateStoreConfig
