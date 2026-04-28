@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -365,9 +366,92 @@ func TestGigaRouter_FinalizeBlocks(t *testing.T) {
 			if !ok {
 				return fmt.Errorf("router[%v].Giga(): none, want some", i)
 			}
-			if n := giga.LastCommittedBlockNumber(); n <= 0 {
-				return fmt.Errorf("router[%v].LastCommittedBlockNumber() = %v, want > 0", i, n)
+			committed := giga.LastCommittedBlockNumber()
+			if committed <= 0 {
+				return fmt.Errorf("router[%v].LastCommittedBlockNumber() = %v, want > 0", i, committed)
 			}
+			// Covers GigaRouter.BlockByNumber — the accessor used by the
+			// Autobahn branch in env.Block to serve /block and evmrpc block
+			// lookups. Fetch the last committed block and verify it carries
+			// the expected height + hash, the right chain id, and that the
+			// payload Txs round-tripped (we just submitted txs).
+			rb, err := giga.BlockByNumber(ctx, committed)
+			if err != nil {
+				return fmt.Errorf("router[%v].BlockByNumber(%v): %w", i, committed, err)
+			}
+			if rb == nil || rb.Block == nil {
+				return fmt.Errorf("router[%v].BlockByNumber(%v): nil block", i, committed)
+			}
+			if rb.Block.Height != committed {
+				return fmt.Errorf("router[%v].BlockByNumber(%v): got height %v", i, committed, rb.Block.Height)
+			}
+			if len(rb.BlockID.Hash) == 0 {
+				return fmt.Errorf("router[%v].BlockByNumber(%v): empty block hash", i, committed)
+			}
+			if rb.Block.Header.ChainID != genDoc.ChainID {
+				return fmt.Errorf("router[%v].BlockByNumber(%v): chain id %q, want %q",
+					i, committed, rb.Block.Header.ChainID, genDoc.ChainID)
+			}
+			// Covers GigaRouter.BlockByHash — the accessor used by the
+			// Autobahn branch in env.BlockByHash. Take the hash from the
+			// BlockByNumber result and look up the same block by hash;
+			// verify it round-trips to the same height + chain id.
+			rbh, err := giga.BlockByHash(ctx, rb.BlockID.Hash)
+			if err != nil {
+				return fmt.Errorf("router[%v].BlockByHash(%x): %w", i, rb.BlockID.Hash, err)
+			}
+			if rbh == nil || rbh.Block == nil {
+				return fmt.Errorf("router[%v].BlockByHash(%x): nil block", i, rb.BlockID.Hash)
+			}
+			if rbh.Block.Height != committed {
+				return fmt.Errorf("router[%v].BlockByHash(%x): got height %v, want %v",
+					i, rb.BlockID.Hash, rbh.Block.Height, committed)
+			}
+			if !bytes.Equal(rbh.BlockID.Hash, rb.BlockID.Hash) {
+				return fmt.Errorf("router[%v].BlockByHash(%x): got hash %x, want round-trip",
+					i, rb.BlockID.Hash, rbh.BlockID.Hash)
+			}
+			// Unknown-hash case: must return zero-result with no error,
+			// matching CometBFT's BlockStore.LoadBlockByHash semantics.
+			rbu, err := giga.BlockByHash(ctx, make([]byte, 32))
+			if err != nil {
+				return fmt.Errorf("router[%v].BlockByHash(unknown): %w", i, err)
+			}
+			if rbu == nil {
+				return fmt.Errorf("router[%v].BlockByHash(unknown): nil result", i)
+			}
+			if rbu.Block != nil {
+				return fmt.Errorf("router[%v].BlockByHash(unknown): got non-nil block, want nil", i)
+			}
+			// Wrong-size hashes are also "unknown" in the CometBFT contract.
+			rbw, err := giga.BlockByHash(ctx, []byte{0x01, 0x02})
+			if err != nil {
+				return fmt.Errorf("router[%v].BlockByHash(wrong-size): %w", i, err)
+			}
+			if rbw == nil || rbw.Block != nil {
+				return fmt.Errorf("router[%v].BlockByHash(wrong-size): want zero result, got %+v", i, rbw)
+			}
+		}
+		// At least one of the global blocks we just finalized must carry txs
+		// — the producers fed maxTxsPerBlock*blocksPerLane txs into the
+		// mempool. Walk a small range from the latest backwards and assert
+		// we saw at least one non-empty payload, exercising the
+		// Payload.Txs round-trip end-to-end.
+		giga0, _ := routers[0].Giga().Get()
+		latest := giga0.LastCommittedBlockNumber()
+		sawTxs := false
+		for h := latest; h > 0 && h > latest-int64(blocksPerLane*len(cfgs)); h-- {
+			rb, err := giga0.BlockByNumber(ctx, h)
+			if err != nil {
+				return fmt.Errorf("router[0].BlockByNumber(%v): %w", h, err)
+			}
+			if rb != nil && rb.Block != nil && len(rb.Block.Data.Txs) > 0 {
+				sawTxs = true
+				break
+			}
+		}
+		if !sawTxs {
+			return fmt.Errorf("router[0].BlockByNumber: no non-empty payload found in last %v blocks", blocksPerLane*len(cfgs))
 		}
 		return nil
 	})
